@@ -847,6 +847,47 @@ function seatFooter(shapes) {
   list.w = Math.max(list.w, maxX - list.x);
 }
 
+const HEADER_CHROME = new Set(["title", "legend", "stats", "nav", "hiddenlist"]);
+
+function chartSpanX(shapes) {
+  let minX = Infinity;
+  let maxX = -Infinity;
+  for (const shape of shapes) {
+    if (HEADER_CHROME.has(shape.type)) continue;
+    if (shape.type === "wire") {
+      minX = Math.min(minX, shape.x1, shape.x2);
+      maxX = Math.max(maxX, shape.x1, shape.x2);
+    } else if (Number.isFinite(shape.x)) {
+      minX = Math.min(minX, shape.x);
+      maxX = Math.max(maxX, shape.x + (shape.w || 0));
+    }
+  }
+  return { minX, maxX };
+}
+
+/**
+ * Title on the left of the head, statistics on the right, the same gaps as a
+ * 960-wide slide. A poster that runs past that slide keeps the head where it
+ * was drawn and only slides the header outward, so the head never lands on
+ * the statistics box.
+ */
+function seatPosterChrome(shapes) {
+  const head = shapes.find((shape) => shape.type === "card" && shape.head);
+  if (!head) return;
+  const headCenter = head.x + head.w / 2;
+  const title = shapes.find((shape) => shape.type === "title");
+  const legend = shapes.find((shape) => shape.type === "legend");
+  const stats = shapes.find((shape) => shape.type === "stats");
+  let titleX = headCenter - (SLIDE.width / 2 - 18);
+  let statsX = headCenter + (742 - SLIDE.width / 2);
+  const span = chartSpanX(shapes);
+  if (Number.isFinite(span.minX)) titleX = Math.min(titleX, span.minX);
+  if (stats && Number.isFinite(span.maxX)) statsX = Math.max(statsX, span.maxX - stats.w);
+  if (title) title.x = titleX;
+  if (legend) legend.x = titleX;
+  if (stats) stats.x = statsX;
+}
+
 /** Shift the drawing so cards and lines stay inside the slide. Title, legend, and navigation stay put. */
 export function containOnSlide(shapes) {
   const fixed = new Set(["title", "legend", "nav", "stats", "hiddenlist"]);
@@ -1281,8 +1322,12 @@ export function buildSlides(org, rootKey, mode = "clever") {
   }
 
   for (const slide of slides) {
-    containOnSlide(slide.shapes);
-    if (slide.unbounded) seatFooter(slide.shapes);
+    if (slide.unbounded) {
+      seatPosterChrome(slide.shapes);
+      seatFooter(slide.shapes);
+    } else {
+      containOnSlide(slide.shapes);
+    }
     freezeCards(org, slide.shapes);
     slide.rootLabel = displayName(org.people.get(slide.rootKey));
   }
