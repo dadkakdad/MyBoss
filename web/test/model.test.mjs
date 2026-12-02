@@ -443,6 +443,29 @@ test("a tall unlimited slide keeps the hidden-people note below the tree", () =>
   assert.ok(span.h > SLIDE.height, `height ${span.h}`);
 });
 
+test("unlimited slide keeps the title left of the head and the statistics to its right", () => {
+  const header = ["s", "n", "j", "d", "ms", "mn", "ds", "dn", "l", "t", "o", "i", "c"];
+  const rows = [header, row("Ada", "Lovelace", "CEO", "Office", "", "")];
+  rows.push(row("Solo", "One", "IC", "Tiny", "Ada", "Lovelace"));
+  rows.push(row("Lead", "Big", "Director", "Wide", "Ada", "Lovelace"));
+  for (let i = 0; i < 16; i += 1) rows.push(row(`P${i}`, "Member", "IC", "Wide", "Lead", "Big"));
+  const org = buildOrg(rows);
+  assert.equal(org.fatal, false, org.issues.map((issue) => issue.message).join(" | "));
+  const [slide] = buildSlides(org, org.ceo, "unbounded");
+  const title = slide.shapes.find((shape) => shape.type === "title");
+  const legend = slide.shapes.find((shape) => shape.type === "legend");
+  const stats = slide.shapes.find((shape) => shape.type === "stats");
+  const head = slide.shapes.find((shape) => shape.type === "card" && shape.head);
+  const headCenter = head.x + head.w / 2;
+  assert.ok(Math.abs(headCenter - SLIDE.width / 2) < 1, `head stays centered, at ${headCenter}`);
+  assert.equal(legend.x, title.x);
+  assert.ok(title.x + title.w < head.x - 8, `title ends ${title.x + title.w}, head starts ${head.x}`);
+  assert.ok(stats.x > head.x + head.w + 8, `statistics at ${stats.x}, head ends ${head.x + head.w}`);
+  const span = shapeSpan(slide.shapes.filter((shape) => !["title", "legend", "stats", "hiddenlist"].includes(shape.type)));
+  assert.ok(title.x <= Math.min(18, span.minX) + 0.5, `title ${title.x} vs chart ${span.minX}`);
+  assert.ok(stats.x + stats.w >= Math.max(946, span.maxX) - 0.5, `statistics ends ${stats.x + stats.w} vs chart ${span.maxX}`);
+});
+
 test("a company of 100 or more starts collapsed and still lays out", () => {
   const org = wideOrg(10, 10);
   assert.ok(org.people.get(org.ceo).stats.subordinates >= 100);
