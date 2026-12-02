@@ -402,11 +402,52 @@ function addLine(slide, shape) {
   });
 }
 
+/** PowerPoint refuses a slide longer than 56 inches on either side. */
+const PPT_MAX = 56 * 72;
+
+function exportPlacement(slide) {
+  const frame = contentFrame(slide?.shapes || []);
+  if (!slide?.unbounded) return { dx: 0, dy: 0, scale: 1, w: SLIDE.width, h: SLIDE.height };
+  const scale = Math.min(1, PPT_MAX / Math.max(frame.w, 1), PPT_MAX / Math.max(frame.h, 1));
+  return { dx: -frame.x, dy: -frame.y, scale, w: frame.w * scale, h: frame.h * scale };
+}
+
+function projectShape(shape, place) {
+  const { dx, dy, scale } = place;
+  if (!dx && !dy && scale === 1) return shape;
+  const sx = (value) => (value + dx) * scale;
+  const sy = (value) => (value + dy) * scale;
+  if (shape.type === "wire") {
+    return {
+      ...shape,
+      x1: sx(shape.x1),
+      y1: sy(shape.y1),
+      x2: sx(shape.x2),
+      y2: sy(shape.y2),
+      weight: (shape.weight || 1) * scale,
+    };
+  }
+  if (!Number.isFinite(shape.x)) return shape;
+  const next = {
+    ...shape,
+    x: sx(shape.x),
+    y: sy(shape.y),
+    w: (shape.w || 0) * scale,
+    h: (shape.h || 0) * scale,
+  };
+  if (Number.isFinite(shape.fs)) next.fs = shape.fs * scale;
+  return next;
+}
+
 export async function deckToPptx(org, slides, fileName) {
   const PptxGenJS = window.PptxGenJS;
   if (!PptxGenJS) throw new Error("PowerPoint export is not loaded.");
   const pptx = new PptxGenJS();
-  pptx.defineLayout({ name: "MYBOSS", width: inches(SLIDE.width), height: inches(SLIDE.height) });
+  const placements = slides.map(exportPlacement);
+  const oversized = slides.some((slide) => slide?.unbounded);
+  const pageW = oversized ? Math.max(SLIDE.width, ...placements.map((place) => place.w)) : SLIDE.width;
+  const pageH = oversized ? Math.max(SLIDE.height, ...placements.map((place) => place.h)) : SLIDE.height;
+  pptx.defineLayout({ name: "MYBOSS", width: inches(pageW), height: inches(pageH) });
   pptx.layout = "MYBOSS";
   pptx.author = "MyBoss";
   pptx.title = fileName || "Org chart";
@@ -414,7 +455,7 @@ export async function deckToPptx(org, slides, fileName) {
   slides.forEach((source, index) => {
     const slide = pptx.addSlide();
     slide.background = { color: "FFFFFF" };
-    const shapes = [...source.shapes].sort((a, b) => (a.z || 0) - (b.z || 0));
+    const shapes = [...source.shapes].map((shape) => projectShape(shape, placements[index])).sort((a, b) => (a.z || 0) - (b.z || 0));
     for (const shape of shapes) {
       if (shape.type === "wire") {
         addLine(slide, shape);

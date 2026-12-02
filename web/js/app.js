@@ -27,6 +27,7 @@ import {
   buildSlides,
   dropSubordinateShapes,
   layoutDepartmentShades,
+  openShadeGuide,
   layoutManualBranch,
   layoutSingleCard,
   makeMetrics,
@@ -371,9 +372,17 @@ function createDeck(mode) {
   state.renaming = null;
   if (state.costCenters) showCostCenterStamps(state.org, state.slides, nid);
   const hidden = hiddenTeams(state.slides[0]);
+  if (mode === "unbounded") state.zoom = 1;
   render();
   const placed = fresh.length === 1 ? "Added 1 slide in front." : `Added ${fresh.length} slides in front.`;
-  const fit = mode === "infinity" ? "" : hidden ? ` ${hidden} team${hidden === 1 ? "" : "s"} folded to fit.` : " Chart fits on one slide.";
+  const fit =
+    mode === "infinity"
+      ? ""
+      : mode === "unbounded"
+        ? " Every branch is open, and the page grows to fit."
+        : hidden
+          ? ` ${hidden} team${hidden === 1 ? "" : "s"} folded to fit.`
+          : " Chart fits on one slide.";
   toast(`${placed}${fit}`);
   scheduleSave();
 }
@@ -529,10 +538,12 @@ function shadeDepartments() {
   }
   remember();
   slide.shapes = slide.shapes.filter((shape) => shape.type !== "shade");
+  const cards = slide.shapes.filter((shape) => shape.type === "card");
   const shades = layoutDepartmentShades(
     state.org,
-    slide.shapes.filter((shape) => shape.type === "card"),
+    cards,
     slide.shapes.filter((shape) => shape.type === "wire"),
+    slide.unbounded ? openShadeGuide(cards) : undefined,
   ).map((shade) => ({ ...shade, id: nid("shade") }));
   slide.shapes.push(...shades);
   render();
@@ -1703,9 +1714,20 @@ function renderStatus() {
 
 function baseScale() {
   const stage = $("stage");
-  const availW = Math.max(200, stage.clientWidth - 28);
-  const availH = Math.max(160, stage.clientHeight - 28);
-  return Math.min(availW / SLIDE.width, availH / SLIDE.height, 1.4);
+  const styles = getComputedStyle(stage);
+  const padX = (parseFloat(styles.paddingLeft) || 0) + (parseFloat(styles.paddingRight) || 0);
+  const padY = (parseFloat(styles.paddingTop) || 0) + (parseFloat(styles.paddingBottom) || 0);
+  const availW = Math.max(200, stage.clientWidth - padX);
+  const availH = Math.max(160, stage.clientHeight - padY);
+  const frame = state.frame || { w: SLIDE.width, h: SLIDE.height };
+  return Math.min(availW / Math.max(1, frame.w), availH / Math.max(1, frame.h), 1.4);
+}
+
+/** A poster starts fitted to the window; zoom can still reach a readable card. */
+function maxZoom() {
+  if (!current()?.unbounded) return 2.5;
+  const fit = Math.max(baseScale(), 0.02);
+  return Math.max(2.5, Math.min(16, 1.15 / fit));
 }
 
 function applyScale() {
@@ -1716,16 +1738,27 @@ function applyScale() {
   const width = `${frame.w * scale}px`;
   const height = `${frame.h * scale}px`;
   const transform = `scale(${scale})`;
-  if (holder.style.width === width && holder.style.height === height && $("scaler").style.transform === transform) return;
+  // A poster is the whole frame. A normal slide keeps the 960×540 page on coordinate 0, so overflow hangs off it.
+  const pageLeft = current()?.unbounded ? "0px" : `${-frame.x}px`;
+  const pageTop = current()?.unbounded ? "0px" : `${-frame.y}px`;
+  const page = $("page");
+  if (
+    holder.style.width === width &&
+    holder.style.height === height &&
+    $("scaler").style.transform === transform &&
+    page.style.left === pageLeft &&
+    page.style.top === pageTop
+  ) return;
   holder.style.width = width;
   holder.style.height = height;
+  holder.style.maxHeight = "none";
+  holder.style.aspectRatio = "auto";
   const scaler = $("scaler");
   scaler.style.width = `${frame.w}px`;
   scaler.style.height = `${frame.h}px`;
   scaler.style.transform = transform;
-  const page = $("page");
-  page.style.left = `${-frame.x}px`;
-  page.style.top = `${-frame.y}px`;
+  page.style.left = pageLeft;
+  page.style.top = pageTop;
   const slide = $("slide");
   slide.style.width = `${frame.w}px`;
   slide.style.height = `${frame.h}px`;
@@ -1782,7 +1815,9 @@ async function copySlideText() {
 }
 
 function exportPng() {
-  const canvas = slideToCanvas(state.org || { people: new Map() }, current());
+  const frame = contentFrame(current()?.shapes || []);
+  const longest = Math.max(frame.w, frame.h, 1);
+  const canvas = slideToCanvas(state.org || { people: new Map() }, current(), Math.min(2, 8192 / longest));
   canvas.toBlob((blob) => {
     if (!blob) return;
     downloadBlob(blob, `myboss-slide-${state.active + 1}.png`);
@@ -2294,7 +2329,7 @@ function onKey(event) {
   else if (event.key === "ArrowUp") nudge(0, event.shiftKey ? -10 : -1);
   else if (event.key === "ArrowDown") nudge(0, event.shiftKey ? 10 : 1);
   else if (event.key === "+" || event.key === "=") {
-    state.zoom = Math.min(2.5, state.zoom + 0.1);
+    state.zoom = Math.min(maxZoom(), state.zoom + 0.1);
     applyScale();
   } else if (event.key === "-" || event.key === "_") {
     state.zoom = Math.max(0.4, state.zoom - 0.1);
@@ -2420,6 +2455,7 @@ function bind() {
   });
   $("single").addEventListener("click", () => createDeck("clever"));
   $("infinity").addEventListener("click", () => createDeck("infinity"));
+  $("unbounded").addEventListener("click", () => createDeck("unbounded"));
   $("place-head").addEventListener("click", () => placeCard(true));
   $("place-one").addEventListener("click", () => placeCard(false));
   $("place-auto").addEventListener("click", () => placeBranch("auto"));
@@ -2468,7 +2504,7 @@ function bind() {
   $("pptx").addEventListener("click", () => exportPptx());
   $("json").addEventListener("click", exportJson);
   $("zoom-in").addEventListener("click", () => {
-    state.zoom = Math.min(2.5, state.zoom + 0.1);
+    state.zoom = Math.min(maxZoom(), state.zoom + 0.1);
     applyScale();
   });
   $("zoom-out").addEventListener("click", () => {

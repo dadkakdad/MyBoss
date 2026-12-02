@@ -1362,10 +1362,80 @@ function chooseFit(org, rootKey) {
   return { size, gap: gapY, gapX, gapY, gapExt, visibility, shrunk, box };
 }
 
+/**
+ * Card size and spacing for a tree that stays fully open.
+ * Teams are never folded. When the drawing is already past the guide, spacing
+ * stays at the starting tick instead of stretching further.
+ */
+function chooseOpenFit(org, headKey) {
+  const visibility = allVisible(org, headKey);
+  let size = "Small";
+  let gapX = 5;
+  let gapY = 5;
+  let gapExt = 5;
+  const shrunk = false;
+  const layoutAt = (nextSize, nextX, nextY, nextExt) =>
+    measure(org, headKey, makeMetrics(nextSize, nextX, nextExt, nextY), visibility, shrunk);
+
+  let box = layoutAt(size, gapX, gapY, gapExt);
+  for (const candidate of ["Medium", "Large"]) {
+    const next = layoutAt(candidate, gapX, gapY, gapExt);
+    if (!fits(next)) break;
+    size = candidate;
+    box = next;
+  }
+
+  const card = CARDS[size];
+  const probed = layoutAt(size, gapX + 1 / 3, gapY + 1, gapExt);
+  const nDx = probed.w === box.w ? 0 : (GUIDE.width - box.w) / (probed.w - box.w);
+  const nDy = probed.h === box.h ? nDx : (GUIDE.height - box.h) / (probed.h - box.h);
+  const steps = Number.isFinite(nDx) && Number.isFinite(nDy) ? Math.max(0, Math.round(Math.min(nDx, nDy)) - 1) : 0;
+  gapX = Math.max(0, Math.min(card.w / 2, 5 + steps / 3));
+  gapY = Math.max(0, Math.min(card.h / 3, 5 + steps));
+  box = layoutAt(size, gapX, gapY, gapExt);
+
+  const branchCount = recursiveBranchCount(org, headKey, visibility);
+  if (branchCount > 1 && box.w < GUIDE.width) {
+    gapExt = Math.min(card.w, gapExt + (GUIDE.width - box.w) / (branchCount - 1));
+    box = layoutAt(size, gapX, gapY, gapExt);
+  }
+
+  return { size, gap: gapY, gapX, gapY, gapExt, visibility, shrunk, box };
+}
+
 let shapeSerial = 1;
 function sid(prefix) {
   shapeSerial += 1;
   return `${prefix}-${shapeSerial}`;
+}
+
+/** Drop the hidden-people note below a poster that runs past the classic slide. */
+function seatFooter(shapes) {
+  const list = shapes.find((shape) => shape.type === "hiddenlist");
+  if (!list) return;
+  let bottom = 0;
+  let minX = Infinity;
+  let maxX = -Infinity;
+  for (const shape of shapes) {
+    if (shape.type === "hiddenlist") continue;
+    if (shape.type === "wire") {
+      bottom = Math.max(bottom, shape.y1, shape.y2);
+      minX = Math.min(minX, shape.x1, shape.x2);
+      maxX = Math.max(maxX, shape.x1, shape.x2);
+    } else if (Number.isFinite(shape.y)) {
+      bottom = Math.max(bottom, shape.y + (shape.h || 0));
+      if (Number.isFinite(shape.x)) {
+        minX = Math.min(minX, shape.x);
+        maxX = Math.max(maxX, shape.x + (shape.w || 0));
+      }
+    }
+  }
+  const gap = 12;
+  if (list.y >= bottom + gap) return;
+  list.y = bottom + gap;
+  if (!Number.isFinite(minX)) return;
+  list.x = Math.min(list.x, minX);
+  list.w = Math.max(list.w, maxX - list.x);
 }
 
 /** Shift the drawing so cards and lines stay inside the slide. Title, legend, and navigation stay put. */
@@ -1526,11 +1596,13 @@ function rectsMeet(a, b) {
 function sideOf(shape, reference) {
   if (rectsMeet(shape, reference)) return "intersecting";
   let side = "safe";
+  // Far enough that a poster wider than the classic slide still finds its neighbours.
+  const far = 1e7;
   const bands = {
-    top: { top: -1000, right: reference.right, bottom: reference.top, left: reference.left },
-    right: { top: reference.top, right: 1000, bottom: reference.bottom, left: reference.right },
-    bottom: { top: reference.bottom, right: reference.right, bottom: 1000, left: reference.left },
-    left: { top: reference.top, right: reference.left, bottom: reference.bottom, left: -1000 },
+    top: { top: -far, right: reference.right, bottom: reference.top, left: reference.left },
+    right: { top: reference.top, right: far, bottom: reference.bottom, left: reference.right },
+    bottom: { top: reference.bottom, right: reference.right, bottom: far, left: reference.left },
+    left: { top: reference.top, right: reference.left, bottom: reference.bottom, left: -far },
   };
   for (const name of ["top", "right", "bottom", "left"]) {
     if (rectsMeet(shape, bands[name])) side = name;
@@ -1581,11 +1653,29 @@ function clearOfConnectors(top, bottom, box, wires, span) {
   return { top, bottom };
 }
 
+/**
+ * Bounds a shade is pulled in from. The classic slide guide, or the card
+ * bounds of a poster that is allowed to run past that slide.
+ */
+function openShadeGuide(cards) {
+  const boxes = (cards || []).filter(
+    (card) => card && !card.head && card.managerType !== "Dotted" && Number.isFinite(card.x) && Number.isFinite(card.y),
+  );
+  if (!boxes.length) return { ...SHADE_GUIDE };
+  const pad = 16;
+  return {
+    top: Math.min(...boxes.map((card) => card.y)) - pad,
+    bottom: Math.max(...boxes.map((card) => card.y + card.h)) + pad,
+    left: Math.min(...boxes.map((card) => card.x)) - pad,
+    right: Math.max(...boxes.map((card) => card.x + card.w)) + pad,
+  };
+}
+
 /** Department rectangles from makeDepartments: grow from the cards, then pull each side in from the slide guide. */
-function layoutDepartmentShades(org, cards, wires = []) {
+function layoutDepartmentShades(org, cards, wires = [], guide = SHADE_GUIDE) {
   const members = [];
   for (const card of cards) {
-    if (card.head || card.managerType === "Dotted" || card.y <= SHADE_GUIDE.top) continue;
+    if (card.head || card.managerType === "Dotted" || card.y <= guide.top) continue;
     const person = org.people.get(card.key);
     if (!person) continue;
     members.push({ card, person, box: boxOf(card) });
@@ -1610,7 +1700,7 @@ function layoutDepartmentShades(org, cards, wires = []) {
       right: Math.max(...bucket.boxes.map((box) => box.right)),
       bottom: Math.max(...bucket.boxes.map((box) => box.bottom)),
     };
-    const stretched = { ...SHADE_GUIDE };
+    const stretched = { ...guide };
     for (const other of members) {
       if (other.person.departmentKey === bucket.key) continue; // same department: part of the shade, not a wall
       const side = sideOf(other.box, shade);
@@ -1619,11 +1709,11 @@ function layoutDepartmentShades(org, cards, wires = []) {
       if (side === "right" && other.box.left < stretched.right) stretched.right = other.box.left;
       if (side === "left" && other.box.right > stretched.left) stretched.left = other.box.right;
     }
-    const right = stretched.right !== SHADE_GUIDE.right ? (shade.right + stretched.right) / 2 + 1 : stretched.right + 1;
-    const left = stretched.left !== SHADE_GUIDE.left ? (shade.left + stretched.left) / 2 - 1 : stretched.left - 1;
+    const right = stretched.right !== guide.right ? (shade.right + stretched.right) / 2 + 1 : stretched.right + 1;
+    const left = stretched.left !== guide.left ? (shade.left + stretched.left) / 2 - 1 : stretched.left - 1;
     const cleared = clearOfConnectors(
-      stretched.top !== SHADE_GUIDE.top ? (shade.top + stretched.top) / 2 - 1 : stretched.top - 1,
-      stretched.bottom !== SHADE_GUIDE.bottom ? (shade.bottom + stretched.bottom) / 2 + 1 : stretched.bottom + 1,
+      stretched.top !== guide.top ? (shade.top + stretched.top) / 2 - 1 : stretched.top - 1,
+      stretched.bottom !== guide.bottom ? (shade.bottom + stretched.bottom) / 2 + 1 : stretched.bottom + 1,
       shade,
       wires,
       { left, right },
@@ -1644,8 +1734,8 @@ function layoutDepartmentShades(org, cards, wires = []) {
   }));
 }
 
-function shadeShapes(org, cards, wires) {
-  return layoutDepartmentShades(org, cards, wires);
+function shadeShapes(org, cards, wires, guide) {
+  return layoutDepartmentShades(org, cards, wires, guide);
 }
 
 function headCard(org, rootKey, peeled) {
@@ -1693,7 +1783,8 @@ function headCard(org, rootKey, peeled) {
 
 /**
  * Build one or many slides.
- * mode: "clever" (single slide) or "infinity" (a slide for every folded team).
+ * mode: "clever" (single slide), "infinity" (a slide for every folded team),
+ * or "unbounded" (every branch open on one page that may outgrow the slide).
  */
 function buildSlides(org, rootKey, mode = "clever") {
   shapeSerial = 1;
@@ -1701,7 +1792,7 @@ function buildSlides(org, rootKey, mode = "clever") {
   const slideOf = new Map();
 
   function build(key, parentKey) {
-    const fit = chooseFit(org, key);
+    const fit = mode === "unbounded" ? chooseOpenFit(org, key) : chooseFit(org, key);
     const metrics = makeMetrics(fit.size, fit.gapX ?? fit.gap, fit.gapExt, fit.gapY ?? fit.gap);
     const grown = layoutSubordinates(org, key, metrics, fit.visibility, { shrunk: fit.shrunk });
     const peeled = peelOuterTick(grown);
@@ -1709,16 +1800,14 @@ function buildSlides(org, rootKey, mode = "clever") {
     const dx = SLIDE.width / 2 - tree.anchorX;
     const headComment = org.people.get(key)?.termination ? commentSpace({ size: "Large" }) : 0;
     const body = paint(tree.items, dx, TREE_TOP + headComment + 15);
+    const cards = body.filter((item) => item.type === "card");
+    const wires = body.filter((item) => item.type === "wire");
     const shapes = [
       titleShape(org, key),
       legendShape(),
       statsShape(org, key),
       ...[hiddenListShape(org, key)].filter(Boolean),
-      ...shadeShapes(
-        org,
-        body.filter((item) => item.type === "card"),
-        body.filter((item) => item.type === "wire"),
-      ),
+      ...shadeShapes(org, cards, wires, mode === "unbounded" ? openShadeGuide(cards) : undefined),
       ...headCard(org, key, peeled),
       ...body,
     ];
@@ -1726,6 +1815,7 @@ function buildSlides(org, rootKey, mode = "clever") {
       id: sid("slide"),
       rootKey: key,
       parentKey,
+      unbounded: mode === "unbounded",
       fit: {
         size: fit.size,
         gap: fit.gap,
@@ -1783,6 +1873,7 @@ function buildSlides(org, rootKey, mode = "clever") {
 
   for (const slide of slides) {
     containOnSlide(slide.shapes);
+    if (slide.unbounded) seatFooter(slide.shapes);
     freezeCards(org, slide.shapes);
     slide.rootLabel = displayName(org.people.get(slide.rootKey));
   }
@@ -2905,11 +2996,52 @@ function addLine(slide, shape) {
   });
 }
 
+/** PowerPoint refuses a slide longer than 56 inches on either side. */
+const PPT_MAX = 56 * 72;
+
+function exportPlacement(slide) {
+  const frame = contentFrame(slide?.shapes || []);
+  if (!slide?.unbounded) return { dx: 0, dy: 0, scale: 1, w: SLIDE.width, h: SLIDE.height };
+  const scale = Math.min(1, PPT_MAX / Math.max(frame.w, 1), PPT_MAX / Math.max(frame.h, 1));
+  return { dx: -frame.x, dy: -frame.y, scale, w: frame.w * scale, h: frame.h * scale };
+}
+
+function projectShape(shape, place) {
+  const { dx, dy, scale } = place;
+  if (!dx && !dy && scale === 1) return shape;
+  const sx = (value) => (value + dx) * scale;
+  const sy = (value) => (value + dy) * scale;
+  if (shape.type === "wire") {
+    return {
+      ...shape,
+      x1: sx(shape.x1),
+      y1: sy(shape.y1),
+      x2: sx(shape.x2),
+      y2: sy(shape.y2),
+      weight: (shape.weight || 1) * scale,
+    };
+  }
+  if (!Number.isFinite(shape.x)) return shape;
+  const next = {
+    ...shape,
+    x: sx(shape.x),
+    y: sy(shape.y),
+    w: (shape.w || 0) * scale,
+    h: (shape.h || 0) * scale,
+  };
+  if (Number.isFinite(shape.fs)) next.fs = shape.fs * scale;
+  return next;
+}
+
 async function deckToPptx(org, slides, fileName) {
   const PptxGenJS = window.PptxGenJS;
   if (!PptxGenJS) throw new Error("PowerPoint export is not loaded.");
   const pptx = new PptxGenJS();
-  pptx.defineLayout({ name: "MYBOSS", width: inches(SLIDE.width), height: inches(SLIDE.height) });
+  const placements = slides.map(exportPlacement);
+  const oversized = slides.some((slide) => slide?.unbounded);
+  const pageW = oversized ? Math.max(SLIDE.width, ...placements.map((place) => place.w)) : SLIDE.width;
+  const pageH = oversized ? Math.max(SLIDE.height, ...placements.map((place) => place.h)) : SLIDE.height;
+  pptx.defineLayout({ name: "MYBOSS", width: inches(pageW), height: inches(pageH) });
   pptx.layout = "MYBOSS";
   pptx.author = "MyBoss";
   pptx.title = fileName || "Org chart";
@@ -2917,7 +3049,7 @@ async function deckToPptx(org, slides, fileName) {
   slides.forEach((source, index) => {
     const slide = pptx.addSlide();
     slide.background = { color: "FFFFFF" };
-    const shapes = [...source.shapes].sort((a, b) => (a.z || 0) - (b.z || 0));
+    const shapes = [...source.shapes].map((shape) => projectShape(shape, placements[index])).sort((a, b) => (a.z || 0) - (b.z || 0));
     for (const shape of shapes) {
       if (shape.type === "wire") {
         addLine(slide, shape);
@@ -3737,9 +3869,17 @@ function createDeck(mode) {
   state.renaming = null;
   if (state.costCenters) showCostCenterStamps(state.org, state.slides, nid);
   const hidden = hiddenTeams(state.slides[0]);
+  if (mode === "unbounded") state.zoom = 1;
   render();
   const placed = fresh.length === 1 ? "Added 1 slide in front." : `Added ${fresh.length} slides in front.`;
-  const fit = mode === "infinity" ? "" : hidden ? ` ${hidden} team${hidden === 1 ? "" : "s"} folded to fit.` : " Chart fits on one slide.";
+  const fit =
+    mode === "infinity"
+      ? ""
+      : mode === "unbounded"
+        ? " Every branch is open, and the page grows to fit."
+        : hidden
+          ? ` ${hidden} team${hidden === 1 ? "" : "s"} folded to fit.`
+          : " Chart fits on one slide.";
   toast(`${placed}${fit}`);
   scheduleSave();
 }
@@ -3895,10 +4035,12 @@ function shadeDepartments() {
   }
   remember();
   slide.shapes = slide.shapes.filter((shape) => shape.type !== "shade");
+  const cards = slide.shapes.filter((shape) => shape.type === "card");
   const shades = layoutDepartmentShades(
     state.org,
-    slide.shapes.filter((shape) => shape.type === "card"),
+    cards,
     slide.shapes.filter((shape) => shape.type === "wire"),
+    slide.unbounded ? openShadeGuide(cards) : undefined,
   ).map((shade) => ({ ...shade, id: nid("shade") }));
   slide.shapes.push(...shades);
   render();
@@ -5069,9 +5211,20 @@ function renderStatus() {
 
 function baseScale() {
   const stage = $("stage");
-  const availW = Math.max(200, stage.clientWidth - 28);
-  const availH = Math.max(160, stage.clientHeight - 28);
-  return Math.min(availW / SLIDE.width, availH / SLIDE.height, 1.4);
+  const styles = getComputedStyle(stage);
+  const padX = (parseFloat(styles.paddingLeft) || 0) + (parseFloat(styles.paddingRight) || 0);
+  const padY = (parseFloat(styles.paddingTop) || 0) + (parseFloat(styles.paddingBottom) || 0);
+  const availW = Math.max(200, stage.clientWidth - padX);
+  const availH = Math.max(160, stage.clientHeight - padY);
+  const frame = state.frame || { w: SLIDE.width, h: SLIDE.height };
+  return Math.min(availW / Math.max(1, frame.w), availH / Math.max(1, frame.h), 1.4);
+}
+
+/** A poster starts fitted to the window; zoom can still reach a readable card. */
+function maxZoom() {
+  if (!current()?.unbounded) return 2.5;
+  const fit = Math.max(baseScale(), 0.02);
+  return Math.max(2.5, Math.min(16, 1.15 / fit));
 }
 
 function applyScale() {
@@ -5082,16 +5235,27 @@ function applyScale() {
   const width = `${frame.w * scale}px`;
   const height = `${frame.h * scale}px`;
   const transform = `scale(${scale})`;
-  if (holder.style.width === width && holder.style.height === height && $("scaler").style.transform === transform) return;
+  // A poster is the whole frame. A normal slide keeps the 960×540 page on coordinate 0, so overflow hangs off it.
+  const pageLeft = current()?.unbounded ? "0px" : `${-frame.x}px`;
+  const pageTop = current()?.unbounded ? "0px" : `${-frame.y}px`;
+  const page = $("page");
+  if (
+    holder.style.width === width &&
+    holder.style.height === height &&
+    $("scaler").style.transform === transform &&
+    page.style.left === pageLeft &&
+    page.style.top === pageTop
+  ) return;
   holder.style.width = width;
   holder.style.height = height;
+  holder.style.maxHeight = "none";
+  holder.style.aspectRatio = "auto";
   const scaler = $("scaler");
   scaler.style.width = `${frame.w}px`;
   scaler.style.height = `${frame.h}px`;
   scaler.style.transform = transform;
-  const page = $("page");
-  page.style.left = `${-frame.x}px`;
-  page.style.top = `${-frame.y}px`;
+  page.style.left = pageLeft;
+  page.style.top = pageTop;
   const slide = $("slide");
   slide.style.width = `${frame.w}px`;
   slide.style.height = `${frame.h}px`;
@@ -5148,7 +5312,9 @@ async function copySlideText() {
 }
 
 function exportPng() {
-  const canvas = slideToCanvas(state.org || { people: new Map() }, current());
+  const frame = contentFrame(current()?.shapes || []);
+  const longest = Math.max(frame.w, frame.h, 1);
+  const canvas = slideToCanvas(state.org || { people: new Map() }, current(), Math.min(2, 8192 / longest));
   canvas.toBlob((blob) => {
     if (!blob) return;
     downloadBlob(blob, `myboss-slide-${state.active + 1}.png`);
@@ -5660,7 +5826,7 @@ function onKey(event) {
   else if (event.key === "ArrowUp") nudge(0, event.shiftKey ? -10 : -1);
   else if (event.key === "ArrowDown") nudge(0, event.shiftKey ? 10 : 1);
   else if (event.key === "+" || event.key === "=") {
-    state.zoom = Math.min(2.5, state.zoom + 0.1);
+    state.zoom = Math.min(maxZoom(), state.zoom + 0.1);
     applyScale();
   } else if (event.key === "-" || event.key === "_") {
     state.zoom = Math.max(0.4, state.zoom - 0.1);
@@ -5786,6 +5952,7 @@ function bind() {
   });
   $("single").addEventListener("click", () => createDeck("clever"));
   $("infinity").addEventListener("click", () => createDeck("infinity"));
+  $("unbounded").addEventListener("click", () => createDeck("unbounded"));
   $("place-head").addEventListener("click", () => placeCard(true));
   $("place-one").addEventListener("click", () => placeCard(false));
   $("place-auto").addEventListener("click", () => placeBranch("auto"));
@@ -5834,7 +6001,7 @@ function bind() {
   $("pptx").addEventListener("click", () => exportPptx());
   $("json").addEventListener("click", exportJson);
   $("zoom-in").addEventListener("click", () => {
-    state.zoom = Math.min(2.5, state.zoom + 0.1);
+    state.zoom = Math.min(maxZoom(), state.zoom + 0.1);
     applyScale();
   });
   $("zoom-out").addEventListener("click", () => {

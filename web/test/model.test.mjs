@@ -345,6 +345,104 @@ test("full structure gives a folded team its own slide and links back", () => {
   assert.equal(linked, true);
 });
 
+function shapeSpan(shapes) {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const shape of shapes) {
+    if (shape.type === "wire") {
+      minX = Math.min(minX, shape.x1, shape.x2);
+      maxX = Math.max(maxX, shape.x1, shape.x2);
+      minY = Math.min(minY, shape.y1, shape.y2);
+      maxY = Math.max(maxY, shape.y1, shape.y2);
+    } else if (Number.isFinite(shape.x)) {
+      minX = Math.min(minX, shape.x);
+      maxX = Math.max(maxX, shape.x + (shape.w || 0));
+      minY = Math.min(minY, shape.y);
+      maxY = Math.max(maxY, shape.y + (shape.h || 0));
+    }
+  }
+  return { minX, minY, maxX, maxY, w: maxX - minX, h: maxY - minY };
+}
+
+test("unlimited slide opens every branch on one page that can outgrow the slide", () => {
+  const org = wideOrg(12, 16);
+  assert.equal(org.fatal, false, org.issues.map((issue) => issue.message).join(" | "));
+  const fitted = buildSlides(org, org.ceo, "clever");
+  const open = buildSlides(org, org.ceo, "unbounded");
+  assert.equal(open.length, 1);
+  const slide = open[0];
+  assert.equal(slide.unbounded, true);
+  const cards = slide.shapes.filter((shape) => shape.type === "card");
+  const seen = new Set(cards.map((card) => card.key));
+  for (const key of org.people.keys()) assert.ok(seen.has(key), key);
+  const fittedCount = fitted[0].shapes.filter((shape) => shape.type === "card").length;
+  assert.ok(cards.length > fittedCount, `${cards.length} open cards vs ${fittedCount} fitted`);
+  assert.equal(slide.shapes.some((shape) => shape.type === "link"), false);
+  assert.equal(cards.some((card) => card.collapsed), false);
+  const span = shapeSpan(slide.shapes);
+  assert.ok(span.w > SLIDE.width + 8 || span.h > SLIDE.height + 8, `span ${span.w}×${span.h}`);
+  const shades = slide.shapes.filter((shape) => shape.type === "shade");
+  assert.ok(shades.length >= 3, `shades ${shades.map((shape) => shape.text).join(", ")}`);
+  for (const card of cards) {
+    if (card.head || card.managerType === "Dotted") continue;
+    const person = org.people.get(card.key);
+    if (!person?.department) continue;
+    const shade = shades.find((shape) => shape.text === person.department);
+    assert.ok(shade, person.department);
+    const cx = card.x + card.w / 2;
+    const cy = card.y + card.h / 2;
+    assert.ok(cx >= shade.x - 1 && cx <= shade.x + shade.w + 1, `${person.department} x ${cx} shade ${shade.x}+${shade.w}`);
+    assert.ok(cy >= shade.y - 1 && cy <= shade.y + shade.h + 1, `${person.department} y ${cy} shade ${shade.y}+${shade.h}`);
+  }
+});
+
+test("unlimited slide keeps every Advanced department on the one page", () => {
+  const org = buildOrg(matrixFrom("Advanced"));
+  const many = buildSlides(org, org.ceo, "infinity");
+  const open = buildSlides(org, org.ceo, "unbounded");
+  assert.equal(open.length, 1);
+  const seen = new Set();
+  for (const shape of open[0].shapes) if (shape.type === "card" && shape.key) seen.add(shape.key);
+  for (const key of org.people.keys()) {
+    if (org.people.get(key).hidden) continue;
+    assert.ok(seen.has(key), key);
+  }
+  const wanted = new Set(many.flatMap((slide) => slide.shapes.filter((shape) => shape.type === "shade").map((shape) => shape.text)));
+  const got = new Set(open[0].shapes.filter((shape) => shape.type === "shade").map((shape) => shape.text));
+  for (const name of wanted) assert.ok(got.has(name), name);
+  assert.equal(open[0].shapes.some((shape) => shape.type === "link"), false);
+});
+
+test("a tall unlimited slide keeps the hidden-people note below the tree", () => {
+  const header = ["s", "n", "j", "d", "ms", "mn", "ds", "dn", "l", "t", "o", "i", "c", "h"];
+  const rows = [header, row("Ada", "Lovelace", "CEO", "Office", "", "")];
+  let managerSurname = "Ada";
+  let managerName = "Lovelace";
+  for (let i = 0; i < 18; i += 1) {
+    const lead = `Lead${i}`;
+    rows.push(row(lead, "Manager", "Director", `Dept ${i % 4}`, managerSurname, managerName));
+    rows.push(row(`P${i}`, "Member", "IC", `Dept ${i % 4}`, lead, "Manager"));
+    managerSurname = lead;
+    managerName = "Manager";
+  }
+  rows.push(hiddenRow("Hid", "Den", "IC", "Dept 0", "Lead0", "Manager"));
+  const org = buildOrg(rows);
+  assert.equal(org.fatal, false, org.issues.map((issue) => issue.message).join(" | "));
+  const [slide] = buildSlides(org, org.ceo, "unbounded");
+  const note = slide.shapes.find((shape) => shape.type === "hiddenlist");
+  assert.ok(note, "hidden people are still listed");
+  const lowest = Math.max(...slide.shapes.filter((shape) => shape.type === "card").map((shape) => shape.y + shape.h));
+  assert.ok(note.y >= lowest, `note ${note.y} vs cards ${lowest}`);
+  assert.equal(
+    slide.shapes.some((shape) => shape.type === "card" && org.people.get(shape.key).surname === "Hid"),
+    false,
+  );
+  const span = shapeSpan(slide.shapes.filter((shape) => shape.type !== "hiddenlist"));
+  assert.ok(span.h > SLIDE.height, `height ${span.h}`);
+});
+
 test("a company of 100 or more starts collapsed and still lays out", () => {
   const org = wideOrg(10, 10);
   assert.ok(org.people.get(org.ceo).stats.subordinates >= 100);
@@ -985,7 +1083,7 @@ test("hidden people get no card in any slide of a multi-slide chart", () => {
   rows.push(hiddenRow("Hid", "Top", "eng", "D1", "Ada", "Lovelace"));
   const org = buildOrg(rows);
   assert.equal(org.fatal, false, org.issues.map((i) => i.message).join(" | "));
-  for (const mode of ["clever", "infinity"]) {
+  for (const mode of ["clever", "infinity", "unbounded"]) {
     for (const slide of buildSlides(org, org.ceo, mode)) {
       const surnames = slide.shapes.filter((shape) => shape.type === "card").map((card) => org.people.get(card.key).surname);
       assert.equal(surnames.includes("Hid"), false, `${mode}: no card for a hidden person`);
